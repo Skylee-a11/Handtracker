@@ -1,0 +1,1011 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Visor VR box</title>
+<style>
+body{margin:0;background:#000;color:#fff;font:15px system-ui,sans-serif}
+#ojos{position:fixed;inset:0;display:flex}
+#ojos div{flex:1;min-width:0;overflow:hidden}
+video{width:100%;height:100%;object-fit:contain}
+canvas{position:fixed;inset:0;width:100%;height:100%}
+#arriba{z-index:1;pointer-events:none}
+details{position:fixed;top:8px;left:12px;z-index:2;background:#000c;padding:8px 12px;border-radius:8px;width:min(320px,85vw);max-height:90vh;overflow:auto}
+label{display:block;margin:8px 0}
+input[type=range],select{width:100%}
+button{padding:10px 16px;font:600 1rem system-ui}
+</style>
+</head>
+<body>
+<div id="ojos"><div><video id="a" playsinline muted></video></div><div><video id="b" playsinline muted></video></div></div>
+<canvas id="c"></canvas>
+<canvas id="arriba"></canvas>
+<details id="menu" open>
+  <summary>Menú · v18 <span id="veo"></span></summary>
+  <button id="ir">Encender cámara</button>
+  <label>Cámara <select id="lente"></select></label>
+  <label>Zoom <span id="zv">100%</span><input type="range" id="zoom" min="40" max="200" value="100"></label>
+  <label><input type="checkbox" id="rastreo" checked> Rastreo de manos</label>
+  <label>Modelo <select id="modelo" autocomplete="off">
+    <option value="" selected>Ninguno (mi mano real)</option>
+    <option value="capsulas">Mano 3D</option>
+    <option value="gltf1">modelo 3d - 1</option>
+  </select></label>
+  <label><input type="checkbox" id="cuarto"> Cuarto blanco</label>
+  <label><input type="checkbox" id="apps"> Menú de aplicaciones</label>
+  <label>Clave de YouTube (una sola vez) <input type="password" id="clave" style="width:100%"></label>
+  <label><input type="checkbox" id="lineas"> Líneas</label>
+  <label><input type="checkbox" id="puntos"> Puntos</label>
+  <label><input type="checkbox" id="invertir"> Invertir palma/dorso</label>
+  <label><input type="checkbox" id="puntero"> Mostrar puntero en el dedo</label>
+  <p id="estado" role="status">El código no arrancó.</p>
+</details>
+<script>
+addEventListener('error', e => document.getElementById('estado').textContent = 'Error: ' + e.message + ' (línea ' + e.lineno + ')');
+</script>
+<script>
+const $ = id => document.getElementById(id);
+const a = $('a'), b = $('b'), c = $('c'), arriba = $('arriba'), ga = arriba.getContext('2d');
+let g = c.getContext('2d'); // contexto en el que se está pintando
+const recorte = document.createElement('canvas'), gr = recorte.getContext('2d');
+let stream, manos, cargando = false, vistas = [], ultimo = 0;
+const huesos = [[0,1,2,3,4],[0,5,6,7,8],[5,9,10,11,12],[9,13,14,15,16],[13,17,18,19,20],[0,17]];
+
+async function abrir(id) {
+  stream?.getTracks().forEach(t => t.stop());
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: {
+      ...(id ? { deviceId: { exact: id } } : { facingMode: 'environment' }),
+      width: { ideal: 1440 }, height: { ideal: 1080 } } });
+    for (const v of [a, b]) { v.srcObject = stream; await v.play(); }
+  } catch (e) {
+    $('estado').textContent = 'No se pudo abrir la cámara (' + e.name + ').';
+    return false;
+  }
+  return true;
+}
+
+$('estado').textContent = 'Listo (versión 18). Toca Encender cámara.';
+$('ir').onclick = async () => {
+  // iPhone solo da permiso del giroscopio al tocar un botón
+  try { window.DeviceOrientationEvent?.requestPermission?.().catch(() => {}); } catch {}
+  $('estado').textContent = 'Pidiendo la cámara… si sale una pregunta, toca Permitir.';
+  if (!await abrir()) return;
+  $('estado').textContent = 'Cámara encendida.';
+  $('ir').hidden = true;
+  const actual = stream.getVideoTracks()[0].getSettings().deviceId;
+  const lista = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+  $('lente').replaceChildren(...lista.map((d, i) => new Option(d.label || 'Cámara ' + (i + 1), d.deviceId, false, d.deviceId === actual)));
+  try { await document.documentElement.requestFullscreen(); await screen.orientation.lock('landscape'); } catch {}
+  try { await navigator.wakeLock.request('screen'); } catch {}
+  cargarManos();
+};
+$('lente').onchange = () => abrir($('lente').value);
+
+$('zoom').oninput = () => {
+  $('zv').textContent = $('zoom').value + '%';
+  a.style.transform = b.style.transform = `scale(${$('zoom').value / 100})`;
+};
+
+async function cargarManos() {
+  if (manos || cargando || !$('rastreo').checked) return;
+  cargando = true;
+  $('estado').textContent = 'Cargando rastreo de manos…';
+  try {
+    const base = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+    const m = await import(base + '/vision_bundle.mjs');
+    const files = await m.FilesetResolver.forVisionTasks(base + '/wasm');
+    manos = await m.HandLandmarker.createFromOptions(files, {
+      baseOptions: { delegate: 'GPU', modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task' },
+      runningMode: 'VIDEO', numHands: 2 });
+    $('estado').textContent = 'Rastreo listo.';
+  } catch (e) {
+    $('estado').textContent = 'No cargó el rastreo: ' + e.message;
+  }
+  cargando = false;
+}
+$('rastreo').onchange = () => { vistas = []; if (stream) cargarManos(); };
+
+// Mano con volumen: cápsulas de tres tonos, de la más lejana a la más cercana
+function mano3d(p, w, h) {
+  const x = i => p[i].x * w, y = i => p[i].y * h;
+  const ancho = Math.hypot(x(9) - x(0), y(9) - y(0)) * .27;
+  const trazo = (puntos, grosor, color, luz) => {
+    g.strokeStyle = color;
+    g.lineWidth = grosor;
+    g.beginPath();
+    puntos.forEach(i => g.lineTo(x(i) - luz, y(i) - luz));
+    g.stroke();
+  };
+  const capas = (puntos, grosor) => {
+    trazo(puntos, grosor, '#8d9095', 0);
+    trazo(puntos, grosor * .8, '#c4c6ca', grosor * .07);
+    trazo(puntos, grosor * .4, '#e4e5e7', grosor * .15);
+  };
+  g.lineCap = g.lineJoin = 'round';
+  const palma = [0, 1, 5, 9, 13, 17, 0];
+  trazo(palma, ancho, '#a9acb1', 0);
+  g.fillStyle = '#c4c6ca';
+  g.beginPath();
+  palma.forEach(i => g.lineTo(x(i), y(i)));
+  g.fill();
+  const piezas = [];
+  for (const dedo of huesos.slice(0, 5))
+    for (let j = 1; j < dedo.length; j++) {
+      const i = dedo[j - 1], k = dedo[j];
+      if (i) piezas.push([i, k, ancho * (1.05 - j * .09)]);
+      else piezas.push([i, k, ancho]);
+    }
+  piezas.sort((m, n) => (p[n[0]].z + p[n[1]].z) - (p[m[0]].z + p[m[1]].z));
+  for (const [i, k, grosor] of piezas) capas([i, k], grosor);
+}
+
+// "modelo 3d - 1": hand.gltf, cada hueso sigue un tramo de la mano detectada
+let modelo1, cargando1 = false, zurdas = [];
+async function cargarModelo1() {
+  if (modelo1 || cargando1) return;
+  cargando1 = true;
+  $('estado').textContent = 'Cargando modelo 3d - 1…';
+  try {
+    const cdn = 'https://cdn.jsdelivr.net/npm/three@0.160.0';
+    const T = await import(cdn + '/+esm');
+    const { GLTFLoader } = await import(cdn + '/examples/jsm/loaders/GLTFLoader.js/+esm');
+    const archivo = await new GLTFLoader().loadAsync('hand.gltf');
+    const escena = new T.Scene(), raiz = archivo.scene;
+    let malla;
+    raiz.traverse(o => { if (o.isSkinnedMesh) malla = o; });
+    malla.frustumCulled = false;
+    malla.material.roughness = .6;
+    // Los huesos ya orientan las normales: así la mano reflejada no sale con la luz invertida
+    malla.material.onBeforeCompile = sombra => {
+      sombra.fragmentShader = sombra.fragmentShader.replace('#include <normal_fragment_begin>',
+        T.ShaderChunk.normal_fragment_begin.replace(/gl_FrontFacing \? 1\.0 : - 1\.0/, '1.0'));
+    };
+    raiz.updateMatrixWorld(true);
+    const luz = new T.DirectionalLight(0xffffff, 1.8);
+    luz.position.set(-1, 1, 2);
+    escena.add(raiz, new T.HemisphereLight(0xffffff, 0x444444, 2), luz);
+
+    escena.updateMatrixWorld(true);
+    escena.matrixWorldAutoUpdate = false; // los huesos se colocan a mano
+
+    const joints = archivo.parser.json.skins[0].joints;
+    const hueso = n => malla.skeleton.bones[joints.indexOf(n)];
+    const reposo = {}, P = {};
+    for (const n of joints) {
+      reposo[n] = hueso(n).matrixWorld.clone();
+      P[n] = new T.Vector3().setFromMatrixPosition(reposo[n]);
+    }
+    // [huesos, punto inicial, punto final, nodo inicial, nodo final, ¿pulgar?]
+    const tramos = [
+      [[1, 2], 0, 9, 2, 11],                // antebrazo y palma
+      [[19], 2, 3, 19, 20, true],           // pulgar
+      [[20, 21], 3, 4, 20, 21, true]
+    ];
+    [15, 11, 7, 3].forEach((n, d) => { // índice, medio, anular, meñique
+      const k = 5 + d * 4;
+      tramos.push([[n], k, k + 1, n, n + 1], [[n + 1], k + 1, k + 2, n + 1, n + 2], [[n + 2, n + 3], k + 2, k + 3, n + 2, n + 3]);
+    });
+
+    // Ejes de un tramo: a lo largo (x), hacia el índice (y) y grosor (z)
+    const ejes = (ini, fin, lat, normal, pulgar, signo) => {
+      const x = fin.clone().sub(ini).normalize();
+      const y = pulgar
+        ? normal.clone().cross(x).normalize().multiplyScalar(signo)
+        : lat.clone().addScaledVector(x, -lat.dot(x)).normalize();
+      return [x, y, x.clone().cross(y).multiplyScalar(signo)];
+    };
+    const palma = (muneca, medio, indice, menique, signo) => {
+      const lat = indice.clone().sub(menique).normalize();
+      return [lat, medio.clone().sub(muneca).cross(lat).normalize().multiplyScalar(signo)];
+    };
+    const [latR, normR] = palma(P[2], P[11], P[15], P[3], 1);
+    for (const t of tramos) {
+      const [, , , i, k, pulgar] = t;
+      t.base = new T.Matrix4().makeBasis(...ejes(P[i], P[k], latR, normR, pulgar, 1)).transpose();
+    }
+
+    const render = new T.WebGLRenderer({ alpha: true, antialias: true });
+    render.autoClear = false;
+    const camara = new T.OrthographicCamera(0, 1, 0, -1, 1, 20000);
+    camara.position.z = 10000;
+    const M = new T.Matrix4(), mover = new T.Matrix4();
+
+    modelo1 = (lista, izq, w, h) => {
+      render.setSize(Math.round(w), Math.round(h), false);
+      camara.right = w;
+      camara.bottom = -h;
+      camara.updateProjectionMatrix();
+      render.clear();
+      lista.forEach((lm, m) => {
+        const q = lm.map(v => new T.Vector3(v.x * w, -v.y * h, -v.z * w));
+        const signo = izq[m] ? -1 : 1; // -1 refleja el modelo
+        const [lat, normal] = palma(q[0], q[9], q[5], q[17], signo);
+        const escala = q[0].distanceTo(q[9]) / P[2].distanceTo(P[11]);
+        for (const t of tramos) {
+          const [nodos, ini, fin, i, k, pulgar] = t;
+          const [x, y, z] = ejes(q[ini], q[fin], lat, normal, pulgar, signo);
+          const largo = q[ini].distanceTo(q[fin]) / P[i].distanceTo(P[k]);
+          M.makeBasis(x.multiplyScalar(largo), y.multiplyScalar(escala), z.multiplyScalar(escala))
+            .multiply(t.base).setPosition(q[ini])
+            .multiply(mover.makeTranslation(-P[i].x, -P[i].y, -P[i].z));
+          for (const n of nodos) hueso(n).matrixWorld.multiplyMatrices(M, reposo[n]);
+        }
+        render.clearDepth();
+        render.render(escena, camara);
+      });
+      return render.domElement;
+    };
+    $('estado').textContent = 'modelo 3d - 1 listo.';
+  } catch (e) {
+    $('estado').textContent = 'No cargó modelo 3d - 1: ' + e.message;
+  }
+  cargando1 = false;
+}
+$('modelo').onchange = () => { if ($('modelo').value === 'gltf1') cargarModelo1(); };
+
+// Cuarto blanco: caja 3D que gira con el giroscopio; la cámara sigue activa para el rastreo
+const por = (A, B) => A.map(f => [0, 1, 2].map(c => f[0] * B[0][c] + f[1] * B[1][c] + f[2] * B[2][c]));
+const giroX = t => [[1, 0, 0], [0, Math.cos(t), -Math.sin(t)], [0, Math.sin(t), Math.cos(t)]];
+const giroY = t => [[Math.cos(t), 0, Math.sin(t)], [0, 1, 0], [-Math.sin(t), 0, Math.cos(t)]];
+const giroZ = t => [[Math.cos(t), -Math.sin(t), 0], [Math.sin(t), Math.cos(t), 0], [0, 0, 1]];
+let vista = [[1, 0, 0], [0, 1, 0], [0, 0, 1]], frente = null, hayGiro = false;
+
+addEventListener('deviceorientation', e => {
+  if (e.beta === null || e.alpha === null) return;
+  hayGiro = true;
+  const r = Math.PI / 180;
+  const m = [giroX(e.beta * r), giroZ(-e.gamma * r), giroX(-Math.PI / 2), giroZ(-(screen.orientation?.angle || 0) * r)]
+    .reduce(por, giroY(e.alpha * r));
+  if (frente === null) frente = Math.atan2(m[0][2], m[2][2]); // la pared del fondo queda al frente
+  vista = por(giroY(-frente), m);
+});
+
+$('cuarto').onchange = async () => {
+  if (!$('cuarto').checked) return;
+  try { await DeviceOrientationEvent.requestPermission?.(); } catch {}
+  setTimeout(() => {
+    if (!hayGiro) $('estado').textContent = 'Sin giroscopio: activa Sensores de movimiento en los ajustes del navegador y recarga.';
+  }, 1500);
+};
+
+const caras = []; // [color, esquina, lado u, lado v]
+for (const [color, o, u, v] of [
+  ['#f5f5f6', [-3, -1.6, -3], [6, 0, 0], [0, 3.6, 0]], // frente
+  ['#f5f5f6', [-3, -1.6, 3], [6, 0, 0], [0, 3.6, 0]],  // atrás
+  ['#e9e9eb', [-3, -1.6, -3], [0, 0, 6], [0, 3.6, 0]], // izquierda
+  ['#e9e9eb', [3, -1.6, -3], [0, 0, 6], [0, 3.6, 0]],  // derecha
+  ['#dcdcdf', [-3, -1.6, -3], [6, 0, 0], [0, 0, 6]],   // piso
+  ['#fcfcfc', [-3, 2, -3], [6, 0, 0], [0, 0, 6]]       // techo
+]) caras.push([color, (i, j) => o.map((n, k) => n + u[k] * i + v[k] * j)]);
+
+function cuartoBlanco(x, ancho, alto) {
+  const cx = x + ancho / 2, cy = alto / 2, foco = ancho * .7, cerca = -.05;
+  const aVista = q => [0, 1, 2].map(c => q[0] * vista[0][c] + q[1] * vista[1][c] + q[2] * vista[2][c]);
+  const trazar = puntos => { // recorta lo que queda detrás y proyecta
+    const dentro = [];
+    puntos.forEach((q, n) => {
+      const r = puntos[(n + 1) % puntos.length];
+      if (q[2] < cerca) dentro.push(q);
+      if ((q[2] < cerca) !== (r[2] < cerca)) {
+        const t = (cerca - q[2]) / (r[2] - q[2]);
+        dentro.push(q.map((v, k) => v + (r[k] - v) * t));
+      }
+    });
+    g.beginPath();
+    dentro.forEach(q => g.lineTo(cx - foco * q[0] / q[2], cy + foco * q[1] / q[2]));
+  };
+  g.lineWidth = 1;
+  g.strokeStyle = '#c6c6cb';
+  for (const [color, punto] of caras) {
+    g.fillStyle = color;
+    trazar([[0, 0], [1, 0], [1, 1], [0, 1]].map(q => aVista(punto(...q))));
+    g.fill();
+    for (let n = 0; n <= 6; n++)
+      for (const linea of [[punto(n / 6, 0), punto(n / 6, 1)], [punto(0, n / 6), punto(1, n / 6)]]) {
+        trazar(linea.map(aVista));
+        g.stroke();
+      }
+  }
+}
+
+// YouTube: miniaturas y búsqueda con la API oficial; un reproductor por ojo, solo el izquierdo suena
+const APPS = ['YouTube', 'App 2', 'App 3', 'App 4', 'App 5', 'App 6']; // aquí irán tus aplicaciones
+let aviso = 'Aplicaciones', pantalla = 'apps', videos = [], pausado = false;
+let lista = [], consulta = '', siguiente = '', categoria = '';
+try { $('clave').value = localStorage.getItem('claveYT') || ''; } catch {}
+$('clave').onchange = () => { try { localStorage.setItem('claveYT', $('clave').value.trim()); } catch {} };
+
+async function cargar(q = '', pagina = '', cat = '', agregar = false) {
+  const clave = $('clave').value.trim();
+  pantalla = 'lista';
+  teclado = null;
+  if (!clave) { lista = []; aviso = 'Falta la clave en el menú'; return; }
+  aviso = 'Cargando…';
+  const datos = new URLSearchParams({ key: clave, part: q ? 'snippet' : 'snippet,status', maxResults: 24, regionCode: 'MX', pageToken: pagina,
+    ...(q ? { q, type: 'video', videoEmbeddable: 'true' } : { chart: 'mostPopular', ...(cat ? { videoCategoryId: cat } : {}) }) });
+  try {
+    const r = await fetch(`https://www.googleapis.com/youtube/v3/${q ? 'search' : 'videos'}?${datos}`);
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error?.errors?.[0]?.reason || r.status);
+    consulta = q;
+    categoria = cat;
+    siguiente = j.nextPageToken || '';
+    const nuevos = j.items.filter(v => v.status?.embeddable !== false).map(v => {
+      const img = new Image();
+      img.src = v.snippet.thumbnails.medium.url;
+      const titulo = new DOMParser().parseFromString(v.snippet.title, 'text/html').body.textContent;
+      return { id: v.id.videoId || v.id, titulo, img, canal: v.snippet.channelTitle || '' };
+    });
+    lista = agregar ? lista.concat(nuevos) : nuevos;
+    if (!agregar) fila = 0;
+    aviso = q ? 'Resultados: ' + q : 'Populares';
+  } catch (e) {
+    aviso = 'Error de YouTube: ' + e.message;
+    $('estado').textContent = aviso;
+  }
+}
+
+function escuchar() {
+  const Voz = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!Voz) { aviso = 'Sin voz: usa el teclado'; return; }
+  const v = new Voz();
+  v.lang = 'es-MX';
+  v.onresult = e => cargar(e.results[0][0].transcript);
+  v.onerror = e => aviso = 'Voz no disponible: ' + e.error;
+  aviso = 'Di qué quieres ver…';
+  try { v.start(); } catch {}
+}
+
+function quitarVideos() { videos.forEach(f => f.remove()); videos = []; }
+function reproducir(id) {
+  quitarVideos();
+  videos = [0, 1].map(ojo => {
+    const f = document.createElement('iframe');
+    f.allow = 'autoplay; encrypted-media';
+    f.referrerPolicy = 'strict-origin-when-cross-origin';
+    f.src = `https://www.youtube.com/embed/${id}?autoplay=1&playsinline=1&controls=0&enablejsapi=1&mute=${ojo}`;
+    f.style.cssText = `position:fixed;border:0;top:14%;width:45%;height:50%;left:${ojo * 50 + 2.5}%`;
+    f.onload = () => setTimeout(ponerVolumen, 1000);
+    document.body.append(f);
+    return f;
+  });
+  pantalla = 'video';
+  pausado = false;
+}
+function pausar() {
+  pausado = !pausado;
+  orden(pausado ? 'pauseVideo' : 'playVideo');
+}
+function orden(func, args = []) {
+  for (const f of videos) f.contentWindow?.postMessage(JSON.stringify({ event: 'command', func, args }), '*');
+}
+const ponerVolumen = () => orden('setVolume', [Math.round(volumen * 100)]);
+function inicio() { teclado = null; quitarVideos(); pantalla = 'apps'; aviso = 'Aplicaciones'; }
+$('apps').addEventListener('change', () => { if (!$('apps').checked) inicio(); });
+
+// Ventana virtual, celdas y punteros en coordenadas de un ojo; u = 1% del ancho del panel
+const CATEGORIAS = [['Todo', ''], ['Música', '10'], ['Deportes', '17'], ['Videojuegos', '20'], ['Noticias', '25']];
+// Cada pantalla recuerda su dirección en el espacio (az, el) y su tamaño
+const nueva = () => ({ az: null, el: 0, x: 0, y: 0, escala: 1, visible: true });
+const ven = { menu: nueva(), video: nueva(), control: nueva(), teclado: nueva() };
+const FOCO = .75; // si las pantallas se "resbalan" al girar la cabeza, ajusta este número
+let foco = 1;
+
+// Dirección del mundo que se ve en el punto (x, y) medido desde el centro del ojo
+function anclar(v, x, y) {
+  v.x = x;
+  v.y = y;
+  if (!hayGiro) return;
+  const q = [x / foco, -y / foco, -1], n = Math.hypot(...q);
+  const d = vista.map(f => (f[0] * q[0] + f[1] * q[1] + f[2] * q[2]) / n);
+  v.az = Math.atan2(d[0], -d[2]);
+  v.el = Math.asin(Math.max(-1, Math.min(1, d[1])));
+}
+
+// Dónde cae en la vista actual una pantalla anclada
+function ubicar(v) {
+  v.visible = true;
+  if (!hayGiro) return;
+  if (v.az === null) return anclar(v, v.x, v.y); // primera vez: queda frente a ti
+  const d = [Math.cos(v.el) * Math.sin(v.az), Math.sin(v.el), -Math.cos(v.el) * Math.cos(v.az)];
+  const q = [0, 1, 2].map(k => d[0] * vista[0][k] + d[1] * vista[1][k] + d[2] * vista[2][k]);
+  v.visible = q[2] < -.3; // detrás o muy de lado: no se dibuja
+  if (v.visible) { v.x = -foco * q[0] / q[2]; v.y = foco * q[1] / q[2]; }
+}
+
+const recentrar = v => Object.assign(v, { az: null, x: 0, y: 0 });
+const principal = () => pantalla === 'video' ? 'video' : 'menu';
+let fila = 0, volumen = .7, brillo = 1, centro = false;
+let dedos = [], zoomDoble = null, palmaInicio = null, elegido = '', cargandoMas = false;
+const limitar = (v, min, max) => Math.min(max, Math.max(min, v));
+const encima = (c, q) => q.x >= c.x && q.x <= c.x + c.an && q.y >= c.y && q.y <= c.y + c.al;
+
+async function desplazar(filas) {
+  if (pantalla !== 'lista' || !lista.length) return;
+  const ultima = Math.max(0, Math.ceil(lista.length / 3) - 2);
+  if (filas > 0 && fila >= ultima && siguiente && !cargandoMas) {
+    cargandoMas = true;
+    await cargar(consulta, siguiente, categoria, true);
+    cargandoMas = false;
+  }
+  fila = limitar(fila + filas, 0, Math.max(0, Math.ceil(lista.length / 3) - 2));
+}
+
+function irInicio() {
+  $('apps').checked = true;
+  centro = false;
+  for (const v of Object.values(ven)) { recentrar(v); v.escala = 1; }
+  elegido = '';
+  inicio();
+}
+
+function panel(x0, y0, ancho, altoU) {
+  const u = ancho / 100, celdas = [];
+  const celda = (tipo, x, y, an, al, nombre, accion, extra = {}) =>
+    celdas.push({ tipo, x: x0 + x * u, y: y0 + y * u, an: an * u, al: al * u, nombre, accion, ...extra });
+  return { x0, y0, u, ancho, alto: altoU * u, celdas, celda };
+}
+
+const barraVolumen = () => ({ valor: volumen, poner: v => { volumen = v; ponerVolumen(); } });
+
+function menuApps(mitad, H) {
+  const v = ven[principal()], pos = v, escala = v.escala;
+  const ancho = Math.min(mitad * .96, H * 1.4) * escala;
+  const cx = mitad / 2 + pos.x, subir = y => H / 2 + pos.y + (y - H / 2) * escala;
+  const video = pantalla === 'video'
+    ? { x: cx - mitad * .45 * escala, y: subir(H * .14), an: mitad * .9 * escala, al: H * .5 * escala } : null;
+  const m = panel(cx - ancho / 2, subir(H * (video ? .67 : .1)), ancho, video ? 20 : pantalla === 'lista' ? 60 : 55);
+  const { celda } = m;
+  if (video) {
+    celda('chip', 8, 2, 26, 7, pausado ? 'Seguir' : 'Pausa', pausar);
+    celda('chip', 37, 2, 26, 7, 'Volver', () => { quitarVideos(); pantalla = 'lista'; });
+    celda('chip', 66, 2, 26, 7, 'Cerrar', inicio);
+    celda('barra', 8, 11, 84, 7, 'Volumen', null, barraVolumen());
+  } else if (pantalla === 'lista') {
+    celda('buscar', 22, 1.5, 50, 6, consulta || 'Buscar', abrirTeclado);
+    celda('chip', 74, 1.5, 12, 6, 'Voz', escuchar);
+    CATEGORIAS.forEach(([n, id], i) => celda('chip', 18 + i * 16.2, 9.5, 15, 5.5, n, () => cargar('', '', id), { activa: !consulta && categoria === id }));
+    [['Inicio', () => cargar()], ['Más', () => desplazar(2)], ['Cerrar', inicio]]
+      .forEach(([n, f], i) => celda('lado', 1, 10 + i * 9, 14, 7.5, n, f));
+    lista.slice(fila * 3, fila * 3 + 6).forEach((v, i) => celda('video', 17 + (i % 3) * 27.5, 17 + Math.floor(i / 3) * 21.5, 26, 20.5, v.titulo, () => reproducir(v.id), v));
+  } else {
+    APPS.forEach((n, i) => celda('app', 4 + (i % 3) * 32, 10 + Math.floor(i / 3) * 22, 28, 18, n,
+      n === 'YouTube' ? () => cargar() : () => aviso = n + ': sin asignar'));
+  }
+  m.video = video;
+  m.zonas = [{ x: m.x0, y: m.y0, an: m.ancho, al: m.alto }, ...(video ? [video] : [])];
+  return m;
+}
+
+function centroControl(mitad, H) {
+  const v = ven.control, ancho = Math.min(mitad * .7, H) * v.escala;
+  const m = panel((mitad - ancho) / 2 + v.x, H / 2 - ancho * .25 + v.y, ancho, 50);
+  m.celda('barra', 6, 10, 88, 9, 'Volumen', null, barraVolumen());
+  m.celda('barra', 6, 22, 88, 9, 'Brillo', null, { valor: brillo, poner: v => brillo = Math.max(.2, v) });
+  m.celda('chip', 6, 36, 42, 9, 'Cuarto blanco', () => { $('cuarto').checked = !$('cuarto').checked; $('cuarto').onchange(); }, { activa: $('cuarto').checked });
+  m.celda('chip', 52, 36, 42, 9, 'Cerrar', () => centro = false);
+  return m;
+}
+
+// ---------- Teclado 3D ----------
+const K = .84, ALTO_T = 58; // K: ancho del borde de arriba respecto al de abajo (inclinación)
+const lienzoT = document.createElement('canvas'), gt = lienzoT.getContext('2d');
+let teclado = null; // { texto, mayus, numeros, tecla, hasta, teclas }
+
+function abrirTeclado() {
+  teclado = { texto: consulta, mayus: false, numeros: false, tecla: '', hasta: 0 };
+  Object.assign(ven.teclado, { az: null, x: 0, y: innerHeight * .03 });
+}
+
+const historial = () => { try { return JSON.parse(localStorage.getItem('busquedasYT')) || []; } catch { return []; } };
+
+function sugerencias() {
+  const t = teclado.texto.toLowerCase(), palabra = t.split(' ').pop();
+  const palabras = lista.flatMap(v => v.titulo.toLowerCase().match(/[a-záéíóúüñ]{4,}/g) || []);
+  const fuente = [...historial(), ...palabras, 'música', 'noticias', 'tutorial'];
+  const enteras = historial().filter(x => t && x.toLowerCase().startsWith(t));
+  const sueltas = fuente.filter(x => x.startsWith(palabra) && x !== palabra)
+    .map(x => teclado.texto.slice(0, teclado.texto.length - palabra.length) + x);
+  return [...new Set([...enteras, ...sueltas])].slice(0, 3);
+}
+
+function buscarTexto() {
+  const q = teclado.texto.trim();
+  if (!q) return;
+  try { localStorage.setItem('busquedasYT', JSON.stringify([q, ...historial().filter(x => x !== q)].slice(0, 12))); } catch {}
+  cargar(q);
+}
+
+// Teclas en unidades del teclado (100 de ancho)
+function teclas() {
+  const lista_ = [];
+  const k = (id, x, y, an, al, rotulo, accion, extra = {}) => lista_.push({ id, x, y, an, al, rotulo, accion, ...extra });
+  const escribir = l => () => { teclado.texto = (teclado.texto + l).slice(0, 80); teclado.mayus = false; };
+  sugerencias().forEach((p, i) => k('s' + i, 2.5 + i * 29.7, 9.5, 28, 5.5, p, () => teclado.texto = p + ' '));
+  k('voz', 91.5, 9.3, 6, 6, '🎤', escuchar, { oscura: true });
+  const filas = teclado.numeros ? ['1234567890', '-/:;()$&@"', '.,?!\'#+'] : ['qwertyuiop', 'asdfghjklñ', 'zxcvbnm'];
+  filas.forEach((fila_, n) => [...fila_].forEach((l, i) => {
+    const letra = teclado.mayus ? l.toUpperCase() : l;
+    k(l, n === 2 ? 15 + i * 10 : 2.5 + i * 9.65, 17.5 + n * 9.6, 8.2, 8.2, letra, escribir(letra));
+  }));
+  k('mayus', 2.5, 36.7, 10, 8.2, '⇧', () => teclado.mayus = !teclado.mayus, { oscura: true, activa: teclado.mayus });
+  k('borrar', 87.5, 36.7, 10, 8.2, '⌫', () => teclado.texto = teclado.texto.slice(0, -1), { oscura: true });
+  k('123', 2.5, 46.8, 10, 8.2, teclado.numeros ? 'ABC' : '123', () => teclado.numeros = !teclado.numeros, { oscura: true });
+  k('cerrar', 14, 46.8, 10, 8.2, '✕', () => teclado = null, { oscura: true });
+  k('espacio', 26, 46.8, 48, 8.2, 'espacio', escribir(' '));
+  k('buscar', 76, 46.8, 21.5, 8.2, 'buscar', buscarTexto, { oscura: true });
+  return lista_;
+}
+
+function ventanaTeclado(mitad, H) {
+  const v = ven.teclado, an = Math.min(mitad * .92, H * 1.25) * v.escala, u = an / 100;
+  return { u, an, al: ALTO_T * u, cx: mitad / 2 + v.x, y0: H / 2 + v.y - 28 * u, teclas: teclas() };
+}
+
+// Pasa un punto de la pantalla al teclado inclinado (perspectiva inversa)
+function enTeclado(m, q) {
+  const yn = (q.y - m.y0) / m.al;
+  const v = yn <= 1 ? yn / (K + yn * (1 - K)) : yn;
+  const s = yn <= 1 ? K / (1 - Math.max(0, v) * (1 - K)) : 1;
+  const x = 50 + (q.x - m.cx) / (m.an * s) * 100, y = v * ALTO_T;
+  return {
+    x, y,
+    dentro: x >= 0 && x <= 100 && y >= 0 && y <= ALTO_T,
+    barra: x >= 36 && x <= 66 && y > ALTO_T && y < ALTO_T + 9,
+    punto: x >= 29 && x < 36 && y > ALTO_T && y < ALTO_T + 9,
+    tecla: m.teclas.find(k => x >= k.x - .6 && x <= k.x + k.an + .6 && y >= k.y - .6 && y <= k.y + k.al + .6)
+  };
+}
+
+function pulsar(k, t) {
+  teclado.tecla = k.id;
+  teclado.hasta = t + 220;
+  k.accion();
+}
+
+// Toque con el índice: la punta se dobla un poco, como al presionar una tecla
+function toqueDedo(e, t, m) {
+  if (!e.senala || e.razon < .6) { e.toques = []; e.armado = true; return; }
+  e.toques = (e.toques || []).filter(h => t - h.t < 350);
+  const alto = e.toques.reduce((x, h) => !x || h.ext > x.ext ? h : x, null);
+  if (e.armado !== false && alto && alto.ext - e.ext > .14) {
+    const k = enTeclado(m, alto.tip).tecla;
+    if (k) pulsar(k, t);
+    e.armado = false;
+    e.fondo = e.ext;
+    e.toques = [];
+  } else if (e.armado === false) {
+    e.fondo = Math.min(e.fondo, e.ext);
+    if (e.ext - e.fondo > .08) e.armado = true;
+  }
+  e.toques.push({ t, ext: e.ext, tip: e.tip });
+}
+
+function pintarTeclado(m, punteros, t) {
+  const u = m.u, W = Math.ceil(m.an), H_ = Math.ceil(m.al), destino = g;
+  if (lienzoT.width !== W || lienzoT.height !== H_) { lienzoT.width = W; lienzoT.height = H_; }
+  gt.clearRect(0, 0, W, H_);
+  g = gt;
+  const caja = (x, y, an, al, color, radio) => {
+    g.fillStyle = color;
+    g.beginPath();
+    g.roundRect(x * u, y * u, an * u, al * u, radio * u);
+    g.fill();
+  };
+  const texto = (s_, x, y, tam, color = '#fff') => {
+    g.font = `500 ${tam * u}px system-ui`;
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    g.fillStyle = color;
+    g.fillText(s_, x * u, y * u);
+  };
+  caja(0, 0, 100, ALTO_T, 'rgba(78,68,62,.9)', 5);
+  caja(0, 0, 100, 7.5, 'rgba(0,0,0,.22)', 3);
+  const visible = teclado.texto.slice(-48);
+  texto(visible ? visible + '|' : aviso.startsWith('Di ') || aviso.includes('oz') ? aviso : 'Buscar en YouTube', 50, 4, 3, visible ? '#fff' : '#cfc8c3');
+  const miradas = punteros.map(e => enTeclado(m, e.senala ? e.tip : e.punto).tecla?.id);
+  for (const k of m.teclas) {
+    const pulsada = teclado.tecla === k.id && t < teclado.hasta, sobre = miradas.includes(k.id);
+    const color = pulsada || k.activa ? '#f4f1ef' : sobre ? 'rgba(255,255,255,.4)' : k.oscura ? 'rgba(0,0,0,.28)' : 'rgba(255,255,255,.17)';
+    const d = pulsada ? .5 : 0;
+    caja(k.x + d, k.y + d, k.an - 2 * d, k.al - 2 * d, color, k.al / 2);
+    const tam = k.id[0] === 's' ? 2.6 : k.rotulo.length > 1 && k.id !== 'voz' ? 3 : k.id === 'voz' ? 3 : 4;
+    texto(k.rotulo.slice(0, 24), k.x + k.an / 2, k.y + k.al / 2, tam, pulsada || k.activa ? '#222' : '#fff');
+  }
+  g = destino;
+  // Se dibuja por franjas para inclinarlo en perspectiva
+  for (let y = 0; y < m.al; y += 2) {
+    const yn = y / m.al, v = yn / (K + yn * (1 - K)), s_ = K / (1 - v * (1 - K));
+    const y2 = Math.min(1, (y + 2) / m.al), v2 = y2 / (K + y2 * (1 - K));
+    g.drawImage(lienzoT, 0, v * H_, W, Math.max(1, (v2 - v) * H_), m.cx - m.an * s_ / 2, m.y0 + y, m.an * s_, 2.5);
+  }
+  // Punto para cerrar y barra para moverlo
+  g.fillStyle = 'rgba(255,255,255,.65)';
+  g.beginPath();
+  g.arc(m.cx - 17 * u, m.y0 + m.al + 4 * u, 1.4 * u, 0, 7);
+  g.fill();
+  g.beginPath();
+  g.roundRect(m.cx - 12 * u, m.y0 + m.al + 3 * u, 24 * u, 2 * u, u);
+  g.fill();
+}
+
+// ---------- Gestos ----------
+// Mide una mano en píxeles de la imagen mostrada
+function leerMano(p, zurda, mitad, H, w, h) {
+  const P = i => ({ x: p[i].x * w, y: p[i].y * h });
+  const dist = (i, j) => Math.hypot(P(i).x - P(j).x, P(i).y - P(j).y);
+  const aPantalla = q => ({ x: (mitad - w) / 2 + q.x, y: (H - h) / 2 + q.y });
+  const T = dist(0, 9) || 1, o = P(0), i = P(5), m = P(17), n = P(9);
+  const cruz = (i.x - o.x) * (m.y - o.y) - (i.y - o.y) * (m.x - o.x);
+  const dePalma = ((zurda ? cruz < 0 : cruz > 0) !== $('invertir').checked) && Math.abs(cruz) > T * T * .25;
+  const abierta = [8, 12, 16, 20].filter(k => dist(k, 0) > dist(k - 2, 0) * 1.15).length >= 3;
+  const doblado = k => dist(k, 0) < dist(k - 2, 0) * 1.15;
+  const puntas = [8, 12, 16, 20].map(k => dist(k, 0) / T);
+  return {
+    nudillo: aPantalla(n),
+    cerrado: Math.max(...puntas), // qué tan lejos queda el dedo más estirado
+    tip: aPantalla(P(8)),
+    ext: dist(8, 0) / T,
+    senala: !doblado(8) && doblado(12) && doblado(16), // solo el índice estirado
+    punto: aPantalla({ x: (P(4).x + P(8).x) / 2, y: (P(4).y + P(8).y) / 2 }),
+    centro: aPantalla({ x: (o.x + i.x + m.x) / 3, y: (o.y + i.y + m.y) / 3 }),
+    razon: dist(4, 8) / T,
+    // dedos hacia arriba = Inicio; mano tumbada (dedos de lado) con la palma a la vista = Centro de control
+    pose: !dePalma || !abierta ? '' : o.y - n.y > Math.abs(n.x - o.x) ? 'inicio'
+      : Math.abs(n.x - o.x) > Math.abs(n.y - o.y) * 1.3 ? 'centro' : ''
+  };
+}
+
+function gestos(t, lecturas, menu, control, mitad, H, tec) {
+  // Empareja cada mano con la más cercana del cuadro anterior
+  const libres = [...dedos];
+  const manosAhora = lecturas.map(l => {
+    let mejor = -1, d = mitad * .35;
+    libres.forEach((e, i) => {
+      const x = Math.hypot(e.centro.x - l.centro.x, e.centro.y - l.centro.y);
+      if (x < d) { d = x; mejor = i; }
+    });
+    const e = mejor < 0 ? { pellizco: false, historia: [], poseDesde: 0, poseAntes: '' } : libres.splice(mejor, 1)[0];
+    Object.assign(e, l, { visto: t });
+    return e;
+  });
+  // Una mano perdida un instante conserva su estado; si no vuelve, se cancela sin hacer clic
+  dedos = manosAhora.concat(libres.filter(e => t - e.visto < 250));
+  if (palmaInicio && t - palmaInicio.visto > 1200) palmaInicio = null;
+
+  for (const e of manosAhora) {
+    const antes = e.pellizco;
+    // Puño: los cuatro dedos doblados, durante dos cuadros seguidos para evitar saltos
+    const quiere = e.cerrado < (e.puno ? 1.45 : 1.2);
+    e.cuadros = quiere !== !!e.puno ? (e.cuadros || 0) + 1 : 0;
+    if (e.cuadros >= 2) {
+      e.puno = quiere;
+      e.cuadros = 0;
+      if (e.puno) agarrar(e, menu, control, tec);
+      else e.soltado = t;
+    }
+    if (e.puno) {
+      mover(e, mitad, H);
+      e.pellizco = false; // un puño nunca cuenta como clic
+      e.modo = 'puno';
+      e.poseAntes = '';
+      continue;
+    }
+    // Al abrir el puño los dedos pasan cerca: se ignoran pinzas y poses un momento
+    const recien = t - (e.soltado ?? -1e9);
+    e.pellizco = recien > 300 && e.razon < (antes ? .45 : .3);
+    if (e.pellizco && !antes) empezar(e, t, menu, control, tec);
+    else if (e.pellizco) seguir(e, t, menu, mitad, H);
+    else if (antes) soltar(e, t);
+
+    if (tec && teclado && !e.pellizco) toqueDedo(e, t, tec);
+
+    const pose = e.pellizco || recien < 900 ? '' : e.pose;
+    if (pose !== e.poseAntes) { e.poseAntes = pose; e.poseDesde = t; e.hecho = false; }
+    if (pose === 'inicio' && t - e.poseDesde > 350) palmaInicio = { mano: e, x: e.centro.x, y: e.centro.y, r: mitad * .07, visto: t };
+    if (pose === 'centro' && t - e.poseDesde > 500 && !e.hecho) { if (!centro) recentrar(ven.control); centro = true; e.hecho = true; palmaInicio = null; }
+  }
+
+  // Dos pinzas: separar amplía, juntar reduce
+  const dos = manosAhora.filter(e => e.pellizco && !e.puno && e.modo !== 'barra' && e.modo !== 'hecho');
+  const clave = dos.find(e => e.win)?.win || (teclado ? 'teclado' : principal());
+  if (dos.length === 2 && (menu || control || tec)) {
+    const d = Math.max(20, Math.hypot(dos[0].punto.x - dos[1].punto.x, dos[0].punto.y - dos[1].punto.y));
+    if (!zoomDoble) zoomDoble = { d, clave, escala: ven[clave].escala };
+    ven[zoomDoble.clave].escala = limitar(zoomDoble.escala * d / zoomDoble.d, .5, 1.8);
+    for (const e of dos) e.modo = 'zoom';
+  } else zoomDoble = null;
+}
+
+// Puño sobre una pantalla: la agarra; al abrir la mano se queda anclada ahí
+function agarrar(e, menu, control, tec) {
+  const q = e.nudillo;
+  const sobre = z => encima({ x: z.x - 20, y: z.y - 20, an: z.an + 40, al: z.al + 40 }, q);
+  e.win = '';
+  if (control && sobre({ x: control.x0, y: control.y0, an: control.ancho, al: control.alto })) e.win = 'control';
+  else if (tec && teclado) {
+    const p = enTeclado(tec, q);
+    if (p.dentro || p.barra || p.punto) e.win = 'teclado';
+  } else if (menu?.zonas.some(sobre)) e.win = principal();
+  e.previo = { ...q };
+}
+
+function mover(e, mitad, H) {
+  if (!e.win) return;
+  const v = ven[e.win], q = e.nudillo;
+  let x = v.x + q.x - e.previo.x, y = v.y + q.y - e.previo.y;
+  if (!hayGiro) { x = limitar(x, -mitad * .5, mitad * .5); y = limitar(y, -H * .5, H * .5); }
+  anclar(v, x, y);
+  e.previo = { ...q };
+}
+
+function empezar(e, t, menu, control, tec) {
+  const q = e.punto;
+  e.t0 = t;
+  e.inicio = { ...q };
+  e.previo = { ...q };
+  e.historia = [{ ...q, t }];
+  e.celda = null;
+  // Botón de inicio en la palma: pinza con esa mano, o tocarlo con la otra
+  if (palmaInicio && (palmaInicio.mano === e || Math.hypot(q.x - palmaInicio.x, q.y - palmaInicio.y) < palmaInicio.r * 1.3)) {
+    palmaInicio = null;
+    e.modo = 'hecho';
+    irInicio();
+    return;
+  }
+  const enControl = control && encima({ x: control.x0, y: control.y0, an: control.ancho, al: control.alto }, q);
+  if (tec && teclado && !enControl) {
+    const p = enTeclado(tec, q);
+    e.celda = null;
+    e.modo = p.tecla ? 'tecla' : 'hecho';
+    e.tecla = p.tecla; // se escribe al soltar, así cerrar el puño no teclea
+    e.win = p.dentro || p.barra ? 'teclado' : '';
+    if (p.punto) teclado = null;
+    return;
+  }
+  const m = enControl ? control : menu;
+  e.celda = m?.celdas.find(c => encima(c, q)) || null;
+  e.modo = e.celda?.tipo === 'barra' ? 'barra' : 'toque';
+  e.win = enControl ? 'control' : menu?.zonas.some(z => encima(z, q)) ? principal() : '';
+  if (e.modo === 'barra') e.valor0 = e.celda.valor;
+}
+
+function seguir(e, t, menu, mitad, H) {
+  const q = e.punto;
+  e.historia = e.historia.filter(h => t - h.t < 200).concat({ ...q, t });
+  const dx = q.x - e.inicio.x, dy = q.y - e.inicio.y;
+  if (e.modo === 'barra') {
+    e.celda.poner(limitar(e.valor0 + dx / (e.celda.an * .8), 0, 1));
+  } else if ((e.modo === 'toque' || e.modo === 'mantener') && Math.hypot(dx, dy) > mitad * .05) {
+    // Rápido y vertical = desplazar; lento = mover la ventana
+    const h = e.historia[0], seg = Math.max(.03, (t - h.t) / 1000);
+    const vy = (q.y - h.y) / seg, vx = (q.x - h.x) / seg;
+    if (e.modo === 'toque' && pantalla === 'lista' && e.win === 'menu' && Math.abs(vy) > H * .7 && Math.abs(vy) > Math.abs(vx) * 1.3) {
+      e.modo = 'hecho';
+      desplazar(vy < 0 ? 1 : -1);
+    } else e.modo = 'hecho';
+  } else if (e.modo === 'toque' && t - e.t0 > 600) {
+    e.modo = 'mantener';
+    elegido = e.celda?.nombre || '';
+  }
+}
+
+function soltar(e, t) {
+  if (e.modo === 'tecla' && teclado) pulsar(e.tecla, t);
+  if (e.modo === 'toque' && t - e.t0 <= 600) { elegido = ''; e.celda?.accion?.(); }
+}
+
+// ---------- Dibujo ----------
+function pintar(m, punteros, tipo) {
+  const u = m.u;
+  const caja = (x, y, an, al, color, radio = u) => {
+    g.fillStyle = color;
+    g.beginPath();
+    g.roundRect(x, y, an, al, radio);
+    g.fill();
+  };
+  const texto = (t, x, y, tam, color, max, alCentro) => {
+    g.font = `500 ${tam * u}px system-ui`;
+    g.textAlign = alCentro ? 'center' : 'left';
+    g.textBaseline = 'middle';
+    g.fillStyle = color;
+    let corto = t;
+    while (corto.length > 1 && g.measureText(corto + (corto === t ? '' : '…')).width > max) corto = corto.slice(0, -1);
+    g.fillText(corto === t ? t : corto + '…', x, y);
+  };
+  caja(m.x0, m.y0, m.ancho, m.alto, '#fff', u * 1.5);
+  if (tipo === 'control') texto('Centro de control', m.x0 + 50 * u, m.y0 + 5 * u, 4, '#0f0f0f', 90 * u, true);
+  else if (pantalla === 'lista') {
+    texto('☰  Videos', m.x0 + 2 * u, m.y0 + 4.5 * u, 3, '#0f0f0f', 18 * u);
+    if (!lista.length || aviso !== 'Populares') texto(aviso, m.x0 + 58 * u, m.y0 + 58.5 * u, 2, '#606060', 80 * u, true);
+  } else if (pantalla === 'apps') texto(aviso, m.x0 + 50 * u, m.y0 + 5 * u, 3.5, '#0f0f0f', 90 * u, true);
+  for (const c of m.celdas) {
+    const sobre = c.nombre === elegido || punteros.some(q => encima(c, q.punto));
+    const medioX = c.x + c.an / 2, medioY = c.y + c.al / 2;
+    if (c.tipo === 'video') {
+      const alto = c.an * 9 / 16;
+      if (sobre) caja(c.x - u * .6, c.y - u * .6, c.an + u * 1.2, c.al + u * 1.2, c.nombre === elegido ? '#8ab4f8' : '#d3e3fd');
+      caja(c.x, c.y, c.an, alto, '#e5e5e5');
+      if (c.img.complete && c.img.naturalWidth) g.drawImage(c.img, c.x, c.y, c.an, alto);
+      texto(c.titulo, c.x, c.y + alto + 2 * u, 2, '#0f0f0f', c.an);
+      texto(c.canal, c.x, c.y + alto + 4.6 * u, 1.7, '#606060', c.an);
+    } else if (c.tipo === 'barra') {
+      caja(c.x, c.y, c.an, c.al, '#e5e5e5', c.al / 2);
+      caja(c.x, c.y, Math.max(c.al, c.an * c.valor), c.al, '#8ab4f8', c.al / 2);
+      texto(c.nombre + ' ' + Math.round(c.valor * 100) + '%', medioX, medioY, c.al / u * .4, '#0f0f0f', c.an, true);
+    } else {
+      const negro = c.activa;
+      caja(c.x, c.y, c.an, c.al, negro ? '#0f0f0f' : sobre ? '#d3e3fd' : c.tipo === 'lado' ? '#fff' : '#f2f2f2', c.tipo === 'buscar' || c.tipo === 'chip' ? c.al / 2 : u);
+      if (c.tipo === 'buscar') texto(c.nombre, c.x + 3 * u, medioY, 2.3, '#707070', c.an - 6 * u);
+      else texto(c.nombre, medioX, medioY, c.tipo === 'app' ? 3.2 : 2.2, negro ? '#fff' : '#0f0f0f', c.an - u, true);
+    }
+  }
+}
+
+// Recorta tu mano real de la cámara para ponerla encima de las ventanas
+function manoReal(w, h) {
+  const W = Math.round(w), Hh = Math.round(h);
+  if (recorte.width !== W || recorte.height !== Hh) { recorte.width = W; recorte.height = Hh; }
+  gr.globalCompositeOperation = 'source-over';
+  gr.clearRect(0, 0, W, Hh);
+  gr.strokeStyle = gr.fillStyle = gr.shadowColor = '#fff';
+  gr.lineCap = gr.lineJoin = 'round';
+  for (const p of vistas) {
+    const x = i => p[i].x * w, y = i => p[i].y * h;
+    const T = Math.hypot(x(9) - x(0), y(9) - y(0));
+    gr.shadowBlur = T * .06;
+    const linea = (puntos, grosor) => {
+      gr.lineWidth = grosor;
+      gr.beginPath();
+      puntos.forEach(([px, py]) => gr.lineTo(px, py));
+      gr.stroke();
+    };
+    const de = (...ids) => ids.map(i => [x(i), y(i)]);
+    linea(de(0, 1, 2), T * .42);
+    linea(de(2, 3, 4), T * .27);
+    for (const k of [5, 9, 13, 17]) linea(de(k, k + 1, k + 2, k + 3), T * (k === 17 ? .21 : .25));
+    linea(de(0, 1, 5, 9, 13, 17, 0), T * .3);
+    gr.beginPath();
+    for (const i of [0, 1, 2, 5, 9, 13, 17]) gr.lineTo(x(i), y(i));
+    gr.fill();
+    linea([[x(0), y(0)], [x(0) * 1.9 - x(9) * .9, y(0) * 1.9 - y(9) * .9]], T * .6); // muñeca y antebrazo
+  }
+  gr.shadowBlur = 0;
+  gr.globalCompositeOperation = 'source-in';
+  gr.drawImage(a, 0, 0, W, Hh);
+  return recorte;
+}
+
+function colocarVideos(v, mitad) {
+  videos.forEach((f, ojo) => {
+    if (!v) { f.style.visibility = 'hidden'; f.dataset.css = ''; return; } // sigue sonando
+    const izq = Math.max(0, -v.x), der = Math.max(0, v.x + v.an - mitad);
+    const css = `position:fixed;border:0;left:${ojo * mitad + v.x}px;top:${v.y}px;width:${v.an}px;height:${v.al}px;clip-path:inset(0 ${der}px 0 ${izq}px)`;
+    if (f.dataset.css !== css) f.style.cssText = f.dataset.css = css;
+  });
+}
+
+function dibujar(t) {
+  requestAnimationFrame(dibujar);
+  const W = innerWidth, H = innerHeight, mitad = W / 2;
+  for (const l of [c, arriba]) if (l.width !== W || l.height !== H) { l.width = W; l.height = H; }
+  let nuevo = false;
+  if (manos && $('rastreo').checked && a.videoWidth && t - ultimo > 45) {
+    ultimo = t;
+    const r = manos.detectForVideo(a, t);
+    vistas = r.landmarks;
+    // Comprobado en el celular: con este criterio el dorso del modelo coincide con el de la mano
+    zurdas = (r.handednesses || r.handedness || []).map(x => x[0]?.categoryName === 'Left');
+    nuevo = true;
+  }
+  const veo = vistas.map((_, i) => zurdas[i] ? 'izquierda' : 'derecha').join(' y ');
+  if ($('veo').textContent !== veo) $('veo').textContent = veo;
+  g.clearRect(0, 0, W, H);
+  ga.clearRect(0, 0, W, H);
+  const s = Math.min(mitad / a.videoWidth, H / a.videoHeight) * $('zoom').value / 100;
+  const w = a.videoWidth * s, h = a.videoHeight * s;
+  foco = w * FOCO || 1;
+  const armar = () => {
+    const k = principal(), usarMenu = $('apps').checked && w, usarControl = centro && w;
+    const usarTeclado = teclado && w;
+    if (usarTeclado) ubicar(ven.teclado);
+    if (usarMenu && !usarTeclado) {
+      if (k === 'video' && ven.video.az === null) Object.assign(ven.video, { az: ven.menu.az, el: ven.menu.el });
+      ubicar(ven[k]);
+    }
+    if (usarControl) ubicar(ven.control);
+    return [usarMenu && !usarTeclado && ven[k].visible ? menuApps(mitad, H) : null,
+      usarControl && ven.control.visible ? centroControl(mitad, H) : null,
+      usarTeclado && ven.teclado.visible ? ventanaTeclado(mitad, H) : null];
+  };
+  if (!$('rastreo').checked) { dedos = []; palmaInicio = null; zoomDoble = null; }
+  else if (nuevo && w) {
+    const [m, cc, tk] = armar();
+    gestos(t, vistas.map((p, i) => leerMano(p, zurdas[i], mitad, H, w, h)), m, cc, mitad, H, tk);
+  }
+  const [menu, control, tec] = armar();
+  if (videos.length) colocarVideos(menu?.video, mitad);
+  const modelo = $('modelo').value;
+  const gltf = modelo === 'gltf1' && modelo1 && vistas.length && w ? modelo1(vistas, zurdas, w, h) : null;
+  const real = !modelo && vistas.length && w ? manoReal(w, h) : null;
+  const punteros = dedos.filter(e => t - e.visto < 250);
+  const fondo = g;
+  for (let ojo = 0; ojo < 2 && w; ojo++) {
+    const recortarOjo = () => { g.save(); g.beginPath(); g.rect(ojo * mitad, 0, mitad, H); g.clip(); g.translate(ojo * mitad, 0); };
+    // Capa de abajo: cuarto y ventana
+    recortarOjo();
+    if ($('cuarto').checked) cuartoBlanco(0, mitad, H);
+    if (menu) pintar(menu, punteros);
+    g.restore();
+    // Capa de arriba (también sobre el video): control, mano y punteros
+    g = ga;
+    recortarOjo();
+    if (tec && teclado) pintarTeclado(tec, punteros, t);
+    if (control) pintar(control, punteros, 'control');
+    for (const e of punteros) {
+      if (!e.puno || !e.win) continue;
+      const z = e.win === 'control' ? control && { x: control.x0, y: control.y0, an: control.ancho, al: control.alto }
+        : e.win === 'teclado' ? tec && { x: tec.cx - tec.an / 2, y: tec.y0, an: tec.an, al: tec.al }
+        : menu && (menu.video || menu.zonas[0]);
+      if (!z) continue;
+      g.strokeStyle = '#fff';
+      g.lineWidth = 3;
+      g.beginPath();
+      g.roundRect(z.x - 6, z.y - 6, z.an + 12, z.al + 12, 14);
+      g.stroke();
+    }
+    g.save();
+    g.translate((mitad - w) / 2, (H - h) / 2);
+    if (real) g.drawImage(real, 0, 0, w, h);
+    if (gltf) g.drawImage(gltf, 0, 0, w, h);
+    for (const p of vistas) {
+      if (modelo === 'capsulas') mano3d(p, w, h);
+      if ($('lineas').checked) {
+        g.strokeStyle = '#0f8';
+        g.lineWidth = 3;
+        for (const dedo of huesos) {
+          g.beginPath();
+          dedo.forEach(i => g.lineTo(p[i].x * w, p[i].y * h));
+          g.stroke();
+        }
+      }
+      if ($('puntos').checked) {
+        g.fillStyle = '#fff';
+        for (const q of p) { g.beginPath(); g.arc(q.x * w, q.y * h, 4, 0, 7); g.fill(); }
+      }
+    }
+    g.restore();
+    if (palmaInicio) {
+      const { x, y, r } = palmaInicio;
+      g.fillStyle = '#fff';
+      g.beginPath(); g.arc(x, y, r, 0, 7); g.fill();
+      g.fillStyle = '#0f0f0f';
+      g.font = `600 ${r * .5}px system-ui`;
+      g.textAlign = 'center';
+      g.textBaseline = 'middle';
+      g.fillText('Inicio', x, y);
+    }
+    for (const e of $('puntero').checked ? punteros : []) {
+      g.beginPath();
+      g.arc(e.punto.x, e.punto.y, e.pellizco ? 6 : 10, 0, 7);
+      g.fillStyle = e.pellizco ? '#22c55e' : '#3b82f6';
+      g.fill();
+      if (e.pellizco && e.modo === 'mantener') {
+        g.strokeStyle = '#22c55e';
+        g.lineWidth = 3;
+        g.beginPath(); g.arc(e.punto.x, e.punto.y, 14, 0, 7); g.stroke();
+      }
+    }
+    g.restore();
+    g = fondo;
+  }
+  if (brillo < 1) { ga.fillStyle = `rgba(0,0,0,${1 - brillo})`; ga.fillRect(0, 0, W, H); }
+  ga.fillStyle = '#000';
+  ga.fillRect(mitad - 2, 0, 4, H);
+}
+requestAnimationFrame(dibujar);
+</script>
+</body>
+</html>
